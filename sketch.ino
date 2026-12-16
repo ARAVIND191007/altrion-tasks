@@ -1,137 +1,157 @@
 #include <WiFi.h>
-#include <time.h>
-#include <LittleFS.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
 #include <DHT.h>
 
-
+// ---------------- Pin & Sensor Config ----------------
 #define DHTPIN 15
 #define DHTTYPE DHT22
 DHT dht(DHTPIN, DHTTYPE);
 
-
+// ---------------- Wi-Fi & ThingSpeak Config ----------------
 const char* WIFI_SSID     = "Wokwi-GUEST";
 const char* WIFI_PASSWORD = "";
-const char* NTP_SERVER    = "pool.ntp.org";
-const long  GMT_OFFSET_SEC = 0;       // Adjust if needed (e.g., 19800 for IST)
-const int   DAYLIGHT_SEC   = 0;
 
+// Replace with your free ThingSpeak Channel ID and Write API Key
+const char* THINGSPEAK_CHANNEL_ID = "YOUR_CHANNEL_ID";
+const char* THINGSPEAK_WRITE_KEY  = "YOUR_WRITE_API_KEY";
+const char* THINGSPEAK_UPDATE_URL = "http://api.thingspeak.com/update";
 
-struct SensorReading {
-  char timestamp[32];
-  unsigned long uptimeSec;
-  float temperatureC;
-  float humidity;
-  bool valid;
-};
+WebServer server(80);
 
-const size_t RING_BUFFER_SIZE = 30;
-SensorReading ringBuffer[RING_BUFFER_SIZE];
-size_t headIdx = 0;       // Next write position
-size_t count   = 0;       // Current number of unread items in buffer
+// ---------------- State & Timing ----------------
+const unsigned long SAMPLE_INTERVAL_MS     = 2000;   // Read sensor every 2s
+const unsigned long THINGSPEAK_INTERVAL_MS = 20000;  // Send to ThingSpeak every 20s
 
-const unsigned long SAMPLE_INTERVAL_MS = 2000;   // Sample every 2 seconds
-const unsigned long FLUSH_INTERVAL_MS  = 15000;  // Save to flash every 15s (set e.g. 120000 for 2 min)
-const char* LOG_FILE_PATH = "/data.log";
+unsigned long lastSampleMs     = 0;
+unsigned long lastThingSpeakMs = 0;
 
-unsigned long lastSampleMs = 0;
-unsigned long lastFlushMs  = 0;
-bool timeSynced = false;
+float latestTempC     = NAN;
+float latestHumidity  = NAN;
+int   lastHttpCode    = 0;
+unsigned long lastUpdateSec = 0;
 
 // ---------------- Helpers ----------------
-void formatTimestamp(char* outBuf, size_t outLen, unsigned long uptimeSec) {
-  struct tm timeinfo;
-  if (getLocalTime(&timeinfo, 50)) {
-    timeSynced = true;
-    strftime(outBuf, outLen, "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
-  } else {
-    snprintf(outBuf, outLen, "UPTIME_%lus", uptimeSec);
-  }
+String jsonEndpointUrl() {
+  return "https://api.thingspeak.com/channels/" + String(THINGSPEAK_CHANNEL_ID) + "/feeds.json?results=20";
 }
 
-void connectWiFiAndNTP() {
+String channelPageUrl() {
+  return "https://thingspeak.com/channels/" + String(THINGSPEAK_CHANNEL_ID);
+}
+
+void connectWiFi() {
   Serial.print("Connecting to Wi-Fi");
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   unsigned long startAttempt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000) {
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 12000) {
     delay(250);
     Serial.print(".");
   }
   Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("Wi-Fi connected. IP: ");
+    Serial.print("Wi-Fi connected! ESP32 IP: ");
     Serial.println(WiFi.localIP());
-    configTime(GMT_OFFSET_SEC, DAYLIGHT_SEC, NTP_SERVER);
   } else {
-    Serial.println("Wi-Fi not connected; continuing with uptime timestamps.");
+    Serial.println("Wi-Fi connection timed out.");
   }
 }
 
-void pushReading(const SensorReading& reading) {
-  ringBuffer[headIdx] = reading;
-  headIdx = (headIdx + 1) % RING_BUFFER_SIZE;
+void sendToThingSpeak(float tempC, float humidity) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[ThingSpeak] Skipped: Wi-Fi not connected.");
+    return;
+  }
+  if (String(THINGSPEAK_WRITE_KEY) == "YOUR_WRITE_API_KEY") {
+    Serial.println("[ThingSpeak] Set THINGSPEAK_WRITE_KEY before uploading data.");
+    return;
+  }
 
-  if (count < RING_BUFFER_SIZE) {
-    count++;
+  HTTPClient http;
+  String url = String(THINGSPEAK_UPDATE_URL) +
+               "?api_key=" + String(THINGSPEAK_WRITE_KEY) +
+               "&field1=" + String(tempC, 1) +
+               "&field2=" + String(humidity, 1);
+
+  http.begin(url);
+  lastHttpCode = http.GET();
+
+  if (lastHttpCode > 0) {
+    String payload = http.getString();
+    lastUpdateSec = millis() / 1000;
+    Serial.printf("[ThingSpeak] HTTP %d | Entry ID: %s\n", lastHttpCode, payload.c_str());
   } else {
-    // Buffer full: oldest entry was overwritten; advance tail conceptually by keeping count capped
-    Serial.println("[RingBuffer] Buffer full — oldest unread sample overwritten.");
+    Serial.printf("[ThingSpeak] Request failed: %s\n", http.errorToString(lastHttpCode).c_str());
   }
+
+  http.end();
 }
 
-void printSavedSample(size_t maxLines = 10) {
-  File file = LittleFS.open(LOG_FILE_PATH, "r");
-  if (!file) {
-    Serial.println("[LittleFS] Failed to open log file for reading.");
-    return;
-  }
+// ---------------- Web Server Routes ----------------
+void handleRoot() {
+  String tStr = isnan(latestTempC) ? "--" : String(latestTempC, 1) + " &deg;C";
+  String hStr = isnan(latestHumidity) ? "--" : String(latestHumidity, 1) + " %";
+  String jsonUrl = jsonEndpointUrl();
+  String chanUrl = channelPageUrl();
 
-  Serial.println("---- Sample of Saved Data (/data.log) ----");
-  size_t printed = 0;
-  while (file.available() && printed < maxLines) {
-    String line = file.readStringUntil('\n');
-    line.trim();
-    if (line.length() > 0) {
-      Serial.println(line);
-      printed++;
-    }
-  }
-  Serial.printf("---- Showing %u line(s) (Total file size: %u bytes) ----\n",
-                (unsigned)printed, (unsigned)file.size());
-  file.close();
+  String html = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32 DHT22 Dashboard</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 16px; background: #0f172a; color: #f8fafc; }
+    .card { background: #1e293b; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .val { font-size: 1.8rem; font-weight: 700; margin-top: 6px; color: #38bdf8; }
+    .label { font-size: 0.85rem; color: #94a3b8; }
+    iframe { width: 100%; height: 260px; border: none; border-radius: 8px; background: #0f172a; }
+    a { color: #7dd3fc; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <h2>ESP32 DHT22 Monitor</h2>
+  <div class="grid">
+    <div class="card">
+      <div class="label">Temperature</div>
+      <div class="val">)rawliteral" + tStr + R"rawliteral(</div>
+    </div>
+    <div class="card">
+      <div class="label">Humidity</div>
+      <div class="val">)rawliteral" + hStr + R"rawliteral(</div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="label" style="margin-bottom:8px;">ThingSpeak Live Chart (Field 1: Temp, Field 2: Humidity)</div>
+    <iframe src="https://thingspeak.com/channels/)rawliteral" + String(THINGSPEAK_CHANNEL_ID) + R"rawliteral(/charts/1?bgcolor=%231e293b&color=%2338bdf8&dynamic=true&results=30&type=line"></iframe>
+    <iframe style="margin-top:10px;" src="https://thingspeak.com/channels/)rawliteral" + String(THINGSPEAK_CHANNEL_ID) + R"rawliteral(/charts/2?bgcolor=%231e293b&color=%2334d399&dynamic=true&results=30&type=line"></iframe>
+  </div>
+  <div class="card">
+    <div class="label">JSON Endpoint</div>
+    <p><a href=")rawliteral" + jsonUrl + R"rawliteral(" target="_blank">)rawliteral" + jsonUrl + R"rawliteral(</a></p>
+    <div class="label">ThingSpeak Channel</div>
+    <p><a href=")rawliteral" + chanUrl + R"rawliteral(" target="_blank">)rawliteral" + chanUrl + R"rawliteral(</a></p>
+  </div>
+</body>
+</html>
+)rawliteral";
+
+  server.send(200, "text/html", html);
 }
 
-void flushRingBufferToFlash() {
-  if (count == 0) {
-    Serial.println("[LittleFS] No buffered readings to flush.");
-    return;
-  }
-
-  File file = LittleFS.open(LOG_FILE_PATH, "a");
-  if (!file) {
-    Serial.println("[LittleFS] Failed to open /data.log for appending!");
-    return;
-  }
-
-  // Oldest entry index in circular buffer
-  size_t tailIdx = (headIdx + RING_BUFFER_SIZE - count) % RING_BUFFER_SIZE;
-  size_t written = 0;
-
-  while (count > 0) {
-    const SensorReading& r = ringBuffer[tailIdx];
-    if (r.valid) {
-      file.printf("%s,uptime=%lus,temp=%.1fC,hum=%.1f%%\n",
-                  r.timestamp, r.uptimeSec, r.temperatureC, r.humidity);
-      written++;
-    }
-    tailIdx = (tailIdx + 1) % RING_BUFFER_SIZE;
-    count--;
-  }
-
-  file.close();
-  Serial.printf("[LittleFS] Flushed %u reading(s) to %s.\n", (unsigned)written, LOG_FILE_PATH);
-  printSavedSample(10);
+void handleJson() {
+  String body = "{";
+  body += "\"temperature_c\":" + (isnan(latestTempC) ? String("null") : String(latestTempC, 1)) + ",";
+  body += "\"humidity_pct\":" + (isnan(latestHumidity) ? String("null") : String(latestHumidity, 1)) + ",";
+  body += "\"last_thingspeak_http\":" + String(lastHttpCode) + ",";
+  body += "\"last_update_uptime_s\":" + String(lastUpdateSec) + ",";
+  body += "\"thingspeak_json_feed\":\"" + jsonEndpointUrl() + "\"";
+  body += "}";
+  server.send(200, "application/json", body);
 }
 
 // ---------------- Main Lifecycle ----------------
@@ -139,52 +159,40 @@ void setup() {
   Serial.begin(115200);
   delay(200);
 
-  if (!LittleFS.begin(true)) {
-    Serial.println("[LittleFS] Mount failed!");
-  } else {
-    Serial.println("[LittleFS] Mounted successfully.");
-  }
-
   dht.begin();
   Serial.println("DHT22 initialized on GPIO 15.");
 
-  connectWiFiAndNTP();
+  connectWiFi();
+
+  server.on("/", handleRoot);
+  server.on("/data.json", handleJson);
+  server.begin();
+  Serial.println("HTTP server started on port 80.");
 }
 
 void loop() {
+  server.handleClient();
   unsigned long now = millis();
 
-  // 1. Sample sensor & store in ring buffer
   if (now - lastSampleMs >= SAMPLE_INTERVAL_MS) {
     lastSampleMs = now;
 
     float h = dht.readHumidity();
     float t = dht.readTemperature();
-    unsigned long uptimeSec = now / 1000;
-
-    SensorReading entry;
-    entry.uptimeSec = uptimeSec;
-    formatTimestamp(entry.timestamp, sizeof(entry.timestamp), uptimeSec);
 
     if (isnan(h) || isnan(t)) {
-      entry.temperatureC = NAN;
-      entry.humidity = NAN;
-      entry.valid = false;
-      Serial.printf("[%s] Failed to read from DHT22 sensor (gracefully skipped).\n", entry.timestamp);
+      Serial.println("Failed to read from DHT22 sensor (gracefully skipped).");
     } else {
-      entry.temperatureC = t;
-      entry.humidity = h;
-      entry.valid = true;
-      pushReading(entry);
-      Serial.printf("[%s] Buffered -> Temp: %.1f °C | Humidity: %.1f %% (Buf: %u/%u)\n",
-                    entry.timestamp, entry.temperatureC, entry.humidity,
-                    (unsigned)count, (unsigned)RING_BUFFER_SIZE);
+      latestTempC = t;
+      latestHumidity = h;
+      Serial.printf("Temp: %.1f °C | Humidity: %.1f %%\n", latestTempC, latestHumidity);
     }
   }
 
-  // 2. Periodically save buffered readings to LittleFS flash
-  if (now - lastFlushMs >= FLUSH_INTERVAL_MS) {
-    lastFlushMs = now;
-    flushRingBufferToFlash();
+  if (now - lastThingSpeakMs >= THINGSPEAK_INTERVAL_MS) {
+    lastThingSpeakMs = now;
+    if (!isnan(latestTempC) && !isnan(latestHumidity)) {
+      sendToThingSpeak(latestTempC, latestHumidity);
+    }
   }
 }

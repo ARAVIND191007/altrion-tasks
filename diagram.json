@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "author": "Anonymous maker",
+  "author": "ARAVIND A",
   "editor": "wokwi",
   "parts": [
     { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
@@ -10,8 +10,8 @@
     [ "esp:TX", "$serialMonitor:RX", "", [] ],
     [ "esp:RX", "$serialMonitor:TX", "", [] ],
     [ "dht1:GND", "esp:GND.1", "black", [ "v0" ] ],
-    [ "dht1:VCC", "esp:3V3", "red", [ "v28.8", "h124.8", "v-86.4" ] ],
-    [ "dht1:SDA", "esp:15", "green", [ "v153.6", "h38.5" ] ]
+    [ "dht1:VCC", "esp:3V3", "red", [ "v57.6", "h76.8", "v-115.2", "h48" ] ],
+    [ "dht1:SDA", "esp:15", "green", [ "v134.4", "h307.3" ] ]
   ],
   "dependencies": {}
 }

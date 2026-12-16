@@ -4,6 +4,7 @@
 # Automatically added based on includes:
 DHT sensor library
 
-DHT11
-DHT sensor library for ESPx
+RS_ThingSpeak
+ThingSpeak
 WiFi
+DHT22
