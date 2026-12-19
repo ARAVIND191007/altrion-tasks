@@ -9,9 +9,9 @@
   "connections": [
     [ "esp:TX", "$serialMonitor:RX", "", [] ],
     [ "esp:RX", "$serialMonitor:TX", "", [] ],
-    [ "dht1:GND", "esp:GND.1", "black", [ "v0" ] ],
-    [ "dht1:VCC", "esp:3V3", "red", [ "v57.6", "h76.8", "v-115.2", "h48" ] ],
-    [ "dht1:SDA", "esp:15", "green", [ "v134.4", "h307.3" ] ]
+    [ "dht1:GND", "esp:GND.1", "black", [ "v67.2", "h124.8" ] ],
+    [ "dht1:SDA", "esp:15", "green", [ "v0" ] ],
+    [ "dht1:VCC", "esp:3V3", "red", [ "v38.4", "h86.4", "v-86.4", "h9.6" ] ]
   ],
   "dependencies": {}
 }
